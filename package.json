@@ -1,0 +1,1 @@
+{"name":"maxai-license-server","version":"1.0.0","engines":{"node":">=22.5"},"scripts":{"start":"node server.js"}}
