@@ -1,13 +1,15 @@
 'use strict';
-// Max Ai license server.
-// Storage: Postgres (Neon) when DATABASE_URL is set — codes, activations
-// and FREE-once records then survive Render restarts/redeploys.
-// Without DATABASE_URL it falls back to local SQLite (node:sqlite),
-// which is only for local dev/tests: on Render free the filesystem is
-// ephemeral, so SQLite data there is lost on spin-down/redeploy.
+// Max Ai license + admin server (v2.0.0).
+// Storage: Postgres (Neon) when DATABASE_URL is set — codes, activations,
+// FREE-once records, devices, submissions and config then survive Render
+// restarts/redeploys. Without DATABASE_URL it falls back to local SQLite
+// (node:sqlite), which is only for local dev/tests: on Render free the
+// filesystem is ephemeral, so SQLite data there is lost on spin-down/redeploy.
 const http = require('node:http');
 const crypto = require('node:crypto');
 
+const VERSION = '2.0.0';
+const STARTED_AT = Date.now();
 const PORT = +(process.env.PORT || 8787);
 const DB_PATH = process.env.DB_PATH || __dirname + '/licenses.db';
 const DATABASE_URL = process.env.DATABASE_URL || '';
@@ -16,7 +18,9 @@ const ADMIN_SECRET = process.env.ADMIN_SECRET || SECRET;
 const TOKEN_TTL_DAYS = +(process.env.TOKEN_TTL_DAYS || 30);
 const RATE_MAX = +(process.env.RATE_MAX || 20);       // per window
 const RATE_WINDOW_MS = +(process.env.RATE_WINDOW_MS || 60000);
+const ERROR_RATE_MAX = +(process.env.ERROR_RATE_MAX || 5); // strict
 const DB_KIND = DATABASE_URL ? 'postgres' : 'sqlite';
+const DAY_MS = 864e5;
 
 const hashKey = k => crypto.createHmac('sha256', SECRET)
   .update('key:' + k).digest('hex');
@@ -43,41 +47,79 @@ function verifyToken(token) {
   } catch { return null; }
 }
 // pg returns BIGINT as string; normalize ids/timestamps to numbers.
+const num = v => v == null ? null : Number(v);
 const normLic = r => r && ({ ...r, id: Number(r.id),
   max_devices: Number(r.max_devices),
-  expires_at: r.expires_at == null ? null : Number(r.expires_at),
-  created_at: Number(r.created_at) });
+  expires_at: num(r.expires_at), created_at: Number(r.created_at) });
 const isUniqueErr = e => e && (e.code === '23505' ||
   String(e.message).includes('UNIQUE'));
+const uptimeSec = () => Math.floor((Date.now() - STARTED_AT) / 1000);
+
+// Schema shared by both stores; only id/blob/bigint spellings differ.
+// All CREATEs are IF NOT EXISTS so migrations are idempotent.
+function schemaSql(pg) {
+  const id = pg ? 'BIGSERIAL PRIMARY KEY' : 'INTEGER PRIMARY KEY';
+  const big = pg ? 'BIGINT' : 'INTEGER';
+  const blob = pg ? 'BYTEA' : 'BLOB';
+  return `
+CREATE TABLE IF NOT EXISTS licenses(
+  id ${id}, key_hash TEXT NOT NULL UNIQUE,
+  key_prefix TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN('free','paid')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN('active','revoked')),
+  max_devices INTEGER NOT NULL DEFAULT 1, expires_at ${big},
+  created_at ${big} NOT NULL);
+CREATE TABLE IF NOT EXISTS activations(
+  id ${id}, license_id ${big} NOT NULL REFERENCES licenses(id),
+  device_hash TEXT NOT NULL, app_version TEXT, platform TEXT,
+  activated_at ${big} NOT NULL, last_verified_at ${big},
+  UNIQUE(license_id, device_hash));
+-- one FREE redemption per device, enforced by the DB itself:
+CREATE TABLE IF NOT EXISTS free_redemptions(
+  device_hash TEXT PRIMARY KEY, license_id ${big} NOT NULL,
+  redeemed_at ${big} NOT NULL);
+CREATE TABLE IF NOT EXISTS audit_logs(
+  id ${id}, event_type TEXT NOT NULL, license_prefix TEXT,
+  device_hash TEXT, ip_address TEXT, success INTEGER NOT NULL,
+  reason TEXT, created_at ${big} NOT NULL);
+CREATE TABLE IF NOT EXISTS config(
+  "key" TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS devices(
+  device_hash TEXT PRIMARY KEY, model TEXT, app_version TEXT,
+  first_seen ${big} NOT NULL, last_seen ${big} NOT NULL,
+  banned INTEGER NOT NULL DEFAULT 0,
+  vip_until ${big} NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS submissions(
+  id ${id}, device_hash TEXT NOT NULL, last6 TEXT NOT NULL,
+  amount ${big} NOT NULL, months INTEGER NOT NULL DEFAULT 0,
+  days INTEGER NOT NULL DEFAULT 0, method TEXT,
+  receipt ${blob},
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK(status IN('pending','approved','rejected')),
+  created_at ${big} NOT NULL, decided_at ${big});
+CREATE TABLE IF NOT EXISTS announcements(
+  id INTEGER PRIMARY KEY, title TEXT, text TEXT,
+  image ${blob}, updated_at ${big});
+CREATE TABLE IF NOT EXISTS errors(
+  id ${id}, device_hash TEXT, app_version TEXT, model TEXT,
+  summary TEXT, created_at ${big} NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_act_device ON activations(device_hash);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_devices_last_seen ON devices(last_seen);
+CREATE INDEX IF NOT EXISTS idx_sub_device ON submissions(device_hash);
+CREATE INDEX IF NOT EXISTS idx_sub_status ON submissions(status);
+CREATE INDEX IF NOT EXISTS idx_errors_created ON errors(created_at);`;
+}
 
 // ---------- SQLite store (local fallback) ----------
 function sqliteStore() {
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(DB_PATH);
-  db.exec(`
-CREATE TABLE IF NOT EXISTS licenses(
-  id INTEGER PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE,
-  key_prefix TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN('free','paid')),
-  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN('active','revoked')),
-  max_devices INTEGER NOT NULL DEFAULT 1, expires_at INTEGER,
-  created_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS activations(
-  id INTEGER PRIMARY KEY, license_id INTEGER NOT NULL REFERENCES licenses(id),
-  device_hash TEXT NOT NULL, app_version TEXT, platform TEXT,
-  activated_at INTEGER NOT NULL, last_verified_at INTEGER,
-  UNIQUE(license_id, device_hash));
--- one FREE redemption per device, enforced by the DB itself:
-CREATE TABLE IF NOT EXISTS free_redemptions(
-  device_hash TEXT PRIMARY KEY, license_id INTEGER NOT NULL,
-  redeemed_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS audit_logs(
-  id INTEGER PRIMARY KEY, event_type TEXT NOT NULL, license_prefix TEXT,
-  device_hash TEXT, ip_address TEXT, success INTEGER NOT NULL,
-  reason TEXT, created_at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_act_device ON activations(device_hash);
-CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);`);
+  db.exec(schemaSql(false));
+  const all = async (sql, p = []) => db.prepare(sql).all(...p);
+  const get = async (sql, p = []) => db.prepare(sql).get(...p) || null;
+  const run = async (sql, p = []) => db.prepare(sql).run(...p).changes;
   return {
-    kind: 'sqlite', db,
+    kind: 'sqlite', db, all, get, run,
     async init() {},
     async ping() { db.prepare('SELECT 1').get(); },
     async audit(ev, pre, dev, ip, ok, reason) {
@@ -175,33 +217,14 @@ function postgresStore() {
   });
   pool.on('error', e => console.error('pg pool error:', e.message));
   const q = (text, params) => pool.query(text, params);
+  // Shared SQL below uses '?' placeholders; translate for pg.
+  const pgSql = sql => { let i = 0; return sql.replace(/\?/g, () => '$' + (++i)); };
+  const all = async (sql, p = []) => (await q(pgSql(sql), p)).rows;
+  const get = async (sql, p = []) => (await all(sql, p))[0] || null;
+  const run = async (sql, p = []) => (await q(pgSql(sql), p)).rowCount;
   return {
-    kind: 'postgres', pool,
-    async init() {
-      await q(`
-CREATE TABLE IF NOT EXISTS licenses(
-  id BIGSERIAL PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE,
-  key_prefix TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN('free','paid')),
-  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN('active','revoked')),
-  max_devices INTEGER NOT NULL DEFAULT 1, expires_at BIGINT,
-  created_at BIGINT NOT NULL);
-CREATE TABLE IF NOT EXISTS activations(
-  id BIGSERIAL PRIMARY KEY,
-  license_id BIGINT NOT NULL REFERENCES licenses(id),
-  device_hash TEXT NOT NULL, app_version TEXT, platform TEXT,
-  activated_at BIGINT NOT NULL, last_verified_at BIGINT,
-  UNIQUE(license_id, device_hash));
--- one FREE redemption per device, enforced by the DB itself:
-CREATE TABLE IF NOT EXISTS free_redemptions(
-  device_hash TEXT PRIMARY KEY, license_id BIGINT NOT NULL,
-  redeemed_at BIGINT NOT NULL);
-CREATE TABLE IF NOT EXISTS audit_logs(
-  id BIGSERIAL PRIMARY KEY, event_type TEXT NOT NULL, license_prefix TEXT,
-  device_hash TEXT, ip_address TEXT, success INTEGER NOT NULL,
-  reason TEXT, created_at BIGINT NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_act_device ON activations(device_hash);
-CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);`);
-    },
+    kind: 'postgres', pool, all, get, run,
+    async init() { await q(schemaSql(true)); },
     async ping() { await q('SELECT 1'); },
     async audit(ev, pre, dev, ip, ok, reason) {
       await q(`INSERT INTO audit_logs(event_type,license_prefix,device_hash,ip_address,success,reason,created_at)
@@ -325,18 +348,115 @@ async function audit(ev, pre, dev, ip, ok, reason) {
 
 // rate limit by IP and by deviceHash
 const hits = new Map();
-function rateLimited(ip, dev) {
+function rateLimited(ip, dev, max = RATE_MAX, bucket = '') {
   const now = Date.now();
-  for (const k of ['ip:' + ip, 'dev:' + dev]) {
+  for (const k of [bucket + 'ip:' + ip, bucket + 'dev:' + dev]) {
     const arr = (hits.get(k) || []).filter(t => now - t < RATE_WINDOW_MS);
     arr.push(now); hits.set(k, arr);
-    if (arr.length > RATE_MAX) return true;
+    if (arr.length > max) return true;
   }
   return false;
 }
 const KEY_RE = /^(FREE|MAXA)-[A-Z0-9]{6,}$/;
+const okRes = body => ({ status: 200, body: { ok: true, ...body } });
+const errRes = (status, error) => ({ status, body: { ok: false, error } });
+const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
+const str = (v, cap) => typeof v === 'string' ? v.slice(0, cap) : '';
+const validDevice = d => typeof d === 'string' && d.length >= 16 &&
+  d.length <= 256;
 
-async function activate({ licenseKey, deviceHash, appVersion, platform }, ip) {
+// ---------- shared helpers (both stores, '?' placeholders) ----------
+async function getDevice(dev) {
+  const r = await store.get(
+    'SELECT * FROM devices WHERE device_hash=?', [dev]);
+  return r && { deviceHash: r.device_hash, model: r.model || '',
+    appVersion: r.app_version || '', firstSeen: Number(r.first_seen),
+    lastSeen: Number(r.last_seen), banned: !!Number(r.banned),
+    vipUntil: Number(r.vip_until || 0) };
+}
+async function registerDevice(dev, model, appVersion) {
+  const now = Date.now();
+  await store.run(`INSERT INTO devices(device_hash,model,app_version,first_seen,last_seen,banned,vip_until)
+    VALUES(?,?,?,?,?,0,0)
+    ON CONFLICT(device_hash) DO UPDATE SET
+      model=COALESCE(excluded.model,devices.model),
+      app_version=COALESCE(excluded.app_version,devices.app_version),
+      last_seen=excluded.last_seen`,
+    [dev, model ? str(model, 128) : null,
+     appVersion ? str(appVersion, 64) : null, now, now]);
+  return getDevice(dev);
+}
+const vipDaysLeft = vipUntil =>
+  vipUntil > Date.now()
+    ? Math.ceil((vipUntil - Date.now()) / DAY_MS) : 0;
+// days>0 extends from max(now, vip_until); days<0 subtracts from
+// vip_until itself and may land in the past (= VIP removed).
+async function adjustVip(dev, days) {
+  await registerDevice(dev);
+  const d = await getDevice(dev);
+  const base = days > 0 ? Math.max(Date.now(), d.vipUntil) : d.vipUntil;
+  const vipUntil = base + days * DAY_MS;
+  await store.run('UPDATE devices SET vip_until=? WHERE device_hash=?',
+    [vipUntil, dev]);
+  return vipUntil;
+}
+async function configMap() {
+  const rows = await store.all('SELECT "key", value FROM config');
+  const m = {};
+  for (const r of rows) m[r.key] = r.value;
+  return m;
+}
+async function setConfig(entries) {
+  for (const [k, v] of Object.entries(entries))
+    await store.run(`INSERT INTO config("key",value) VALUES(?,?)
+      ON CONFLICT("key") DO UPDATE SET value=excluded.value`,
+      [k, v == null ? null : String(v)]);
+  await store.run(`INSERT INTO config("key",value) VALUES('updatedAt',?)
+    ON CONFLICT("key") DO UPDATE SET value=excluded.value`,
+    [String(Date.now())]);
+}
+async function announcement() {
+  return store.get('SELECT * FROM announcements WHERE id=1');
+}
+async function publicConfig() {
+  const m = await configMap();
+  const ann = await announcement();
+  const intOr = (v, d) => v == null || v === '' || isNaN(+v) ? d : +v;
+  return {
+    pricePerMonth: intOr(m.pricePerMonth, 5000),
+    quotaPerDay: intOr(m.quotaPerDay, 3),
+    paymentNumber: m.paymentNumber || '09787868877',
+    minVersion: m.minVersion || '',
+    updateUrl: m.updateUrl || '',
+    broadcastId: intOr(m.broadcastId, 0),
+    broadcastText: m.broadcastText || '',
+    annTitle: (ann && ann.title) || '',
+    annText: (ann && ann.text) || '',
+    hasQr: !!(m.qrImage),
+    hasAnnImage: !!(ann && ann.image && ann.image.length),
+    updatedAt: intOr(m.updatedAt, 0),
+  };
+}
+function decodeImage(b64, capBytes) {
+  // Returns Buffer, null for empty/missing, or 'too_large' / 'invalid'.
+  if (b64 == null || b64 === '') return null;
+  if (typeof b64 !== 'string') return 'invalid';
+  const clean = b64.replace(/^data:image\/[a-z+]+;base64,/i, '');
+  if (!/^[A-Za-z0-9+/=\s]+$/.test(clean)) return 'invalid';
+  const buf = Buffer.from(clean, 'base64');
+  if (!buf.length) return 'invalid';
+  if (buf.length > capBytes) return 'too_large';
+  return buf;
+}
+const subRow = r => ({ id: Number(r.id), deviceHash: r.device_hash,
+  last6: r.last6, amount: Number(r.amount), months: Number(r.months),
+  days: Number(r.days), method: r.method || '', status: r.status,
+  createdAt: Number(r.created_at), decidedAt: num(r.decided_at),
+  hasReceipt: !!(r.has_receipt != null ? Number(r.has_receipt)
+    : (r.receipt && r.receipt.length)) });
+
+// ---------- license activate / verify ----------
+async function activate({ licenseKey, deviceHash, appVersion, platform, model }, ip) {
   const key = String(licenseKey || '').trim().toUpperCase().replace(/\s/g, '');
   const dev = String(deviceHash || '');
   const fail = async (code, status = 400) => {
@@ -345,6 +465,9 @@ async function activate({ licenseKey, deviceHash, appVersion, platform }, ip) {
   };
   if (!KEY_RE.test(key) || dev.length < 16) return fail('invalid_key');
   if (rateLimited(ip, dev)) return fail('rate_limited', 429);
+  const existing = await getDevice(dev);
+  if (existing && existing.banned) return fail('banned', 403);
+  if (model || appVersion) await registerDevice(dev, model, appVersion);
   const lic = await store.licenseByHash(hashKey(key));
   if (!lic) return fail('invalid_key', 404);
   if (lic.status === 'revoked') return fail('key_revoked', 403);
@@ -356,7 +479,7 @@ async function activate({ licenseKey, deviceHash, appVersion, platform }, ip) {
     return fail(r, r === 'invalid_key' ? 404 : 403);
   await audit('activate', lic.key_prefix, dev, ip, true, lic.type);
   const token = signToken({ sub: lic.id, type: lic.type, dev,
-    iat: now, exp: now + TOKEN_TTL_DAYS * 864e5,
+    iat: now, exp: now + TOKEN_TTL_DAYS * DAY_MS,
     licExp: lic.expires_at || null });
   return { status: 200, body: { ok: true, token, type: lic.type,
     expiresAt: lic.expires_at || null } };
@@ -384,7 +507,78 @@ async function verify({ token, deviceHash }, ip) {
     expiresAt: lic.expires_at || null } };
 }
 
-// v12.4 admin issue: only admin-issued keys exist on the server.
+// ---------- public: device / submissions / errors ----------
+async function deviceCheck({ deviceHash, model, appVersion }, ip) {
+  const dev = String(deviceHash || '');
+  if (!validDevice(dev)) return errRes(400, 'invalid_device');
+  if (rateLimited(ip, dev)) return errRes(429, 'rate_limited');
+  const d = await registerDevice(dev, model, appVersion);
+  const latest = await store.get(
+    `SELECT * FROM submissions WHERE device_hash=?
+     ORDER BY created_at DESC, id DESC LIMIT 1`, [dev]);
+  return okRes({ banned: d.banned, vipUntil: d.vipUntil,
+    vipDaysLeft: vipDaysLeft(d.vipUntil),
+    submission: latest ? { status: latest.status,
+      amount: Number(latest.amount), days: Number(latest.days),
+      createdAt: Number(latest.created_at) } : null });
+}
+
+async function submitPayment(body, ip) {
+  const dev = String(body.deviceHash || '');
+  if (!validDevice(dev)) return errRes(400, 'invalid_device');
+  if (rateLimited(ip, dev)) return errRes(429, 'rate_limited');
+  const last6 = String(body.last6 || '');
+  if (!/^\d{6}$/.test(last6)) return errRes(400, 'invalid_last6');
+  const amount = Math.round(+body.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1e9)
+    return errRes(400, 'invalid_amount');
+  const months = body.months == null ? 0 : +body.months;
+  let days = body.days == null ? 0 : +body.days;
+  if (!isInt(months, 0, 120)) return errRes(400, 'invalid_months');
+  if (!days && months) days = months * 30;
+  if (!isInt(days, 1, 3650)) return errRes(400, 'invalid_days');
+  const receipt = decodeImage(body.receiptBase64, 600 * 1024);
+  if (receipt === 'too_large') return errRes(413, 'receipt_too_large');
+  if (receipt === 'invalid') return errRes(400, 'invalid_receipt');
+  const d = await registerDevice(dev, body.model, body.appVersion);
+  if (d.banned) return errRes(403, 'banned');
+  const dup = await store.get(
+    `SELECT id FROM submissions WHERE device_hash=? AND last6=?
+     AND amount=? AND status IN('pending','approved') LIMIT 1`,
+    [dev, last6, amount]);
+  if (dup) return errRes(409, 'duplicate');
+  const row = await store.get(
+    `INSERT INTO submissions(device_hash,last6,amount,months,days,method,receipt,status,created_at)
+     VALUES(?,?,?,?,?,?,?,'pending',?) RETURNING id`,
+    [dev, last6, amount, months, days, str(body.method, 32) || null,
+     receipt, Date.now()]);
+  await audit('submission', null, dev, ip, true, 'id:' + row.id);
+  return okRes({ id: Number(row.id), status: 'pending' });
+}
+
+function sanitizeSummary(s) {
+  return str(s, 2000)
+    .replace(/\b(FREE|MAXA)-[A-Z0-9-]{4,}\b/gi, '[redacted]')
+    .replace(/\b(secret|token|password|api[_-]?key|license[_-]?key)\b\s*[:=]\s*\S+/gi,
+      '$1=[redacted]')
+    .replace(/\b[A-Za-z0-9+/=_-]{32,}\b/g, '[redacted]')
+    .slice(0, 500);
+}
+async function reportError(body, ip) {
+  const dev = String(body.deviceHash || '');
+  if (rateLimited(ip, dev || 'anon', ERROR_RATE_MAX, 'err:'))
+    return errRes(429, 'rate_limited');
+  const summary = sanitizeSummary(body.summary);
+  if (!summary) return errRes(400, 'invalid_summary');
+  await store.run(
+    `INSERT INTO errors(device_hash,app_version,model,summary,created_at)
+     VALUES(?,?,?,?,?)`,
+    [dev ? dev.slice(0, 256) : null, str(body.appVersion, 64) || null,
+     str(body.model, 128) || null, summary, Date.now()]);
+  return okRes({});
+}
+
+// ---------- admin ----------
 const KEY_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // unambiguous
 function adminOk(given) {
   if (!given || typeof given !== 'string') return false;
@@ -407,12 +601,12 @@ async function issue({ type, days, maxDevices }, ip, givenSecret) {
     const d = days == null ? 30 : +days;
     if (!Number.isInteger(d) || d < 1 || d > 36500)
       return fail('invalid_days');
-    exp = Date.now() + d * 864e5;
+    exp = Date.now() + d * DAY_MS;
   } else if (days != null) {
     const d = +days;
     if (!Number.isInteger(d) || d < 1 || d > 36500)
       return fail('invalid_days');
-    exp = Date.now() + d * 864e5;
+    exp = Date.now() + d * DAY_MS;
   }
   const pre = type === 'free' ? 'FREE-' : 'MAXA-';
   for (let tries = 0; tries < 20; tries++) {
@@ -433,49 +627,380 @@ async function issue({ type, days, maxDevices }, ip, givenSecret) {
   return fail('issue_failed', 500);
 }
 
+const count = async (sql, p = []) =>
+  Number((await store.get(sql, p)).c);
+async function adminOverview() {
+  const now = Date.now();
+  const rev = async since => Number((await store.get(
+    `SELECT COALESCE(SUM(amount),0) c FROM submissions
+     WHERE status='approved' AND decided_at>=?`, [since])).c);
+  return okRes({
+    stats: {
+      devices: await count('SELECT COUNT(*) c FROM devices'),
+      active7d: await count(
+        'SELECT COUNT(*) c FROM devices WHERE last_seen>=?',
+        [now - 7 * DAY_MS]),
+      active30d: await count(
+        'SELECT COUNT(*) c FROM devices WHERE last_seen>=?',
+        [now - 30 * DAY_MS]),
+      vip: await count(
+        'SELECT COUNT(*) c FROM devices WHERE vip_until>?', [now]),
+      pendingSubmissions: await count(
+        "SELECT COUNT(*) c FROM submissions WHERE status='pending'"),
+    },
+    revenue: { total: await rev(0), d7: await rev(now - 7 * DAY_MS),
+      d30: await rev(now - 30 * DAY_MS) },
+    health: { db: DB_KIND, uptimeSec: uptimeSec(), version: VERSION },
+  });
+}
+async function decideSubmission(id, approve) {
+  const sub = await store.get('SELECT * FROM submissions WHERE id=?', [id]);
+  if (!sub) return errRes(404, 'not_found');
+  const target = approve ? 'approved' : 'rejected';
+  if (sub.status === target) { // idempotent, no double VIP
+    const d = await getDevice(sub.device_hash);
+    return okRes({ id: Number(id), status: target,
+      vipUntil: d ? d.vipUntil : 0 });
+  }
+  if (sub.status !== 'pending') return errRes(409, 'already_decided');
+  // Conditional update: only the caller that flips pending->target
+  // grants VIP, so concurrent approves cannot double-grant.
+  const changed = await store.run(
+    `UPDATE submissions SET status=?, decided_at=?
+     WHERE id=? AND status='pending'`, [target, Date.now(), id]);
+  let vipUntil = 0;
+  if (changed && approve)
+    vipUntil = await adjustVip(sub.device_hash, Number(sub.days));
+  else {
+    const d = await getDevice(sub.device_hash);
+    vipUntil = d ? d.vipUntil : 0;
+  }
+  return okRes({ id: Number(id), status: target, vipUntil,
+    vipDaysLeft: vipDaysLeft(vipUntil) });
+}
+async function adminConfig(body) {
+  const entries = {};
+  if (body.pricePerMonth != null) {
+    if (!isInt(+body.pricePerMonth, 0, 10000000))
+      return errRes(400, 'invalid_price');
+    entries.pricePerMonth = +body.pricePerMonth;
+  }
+  if (body.quotaPerDay != null) {
+    if (!isInt(+body.quotaPerDay, 0, 1000))
+      return errRes(400, 'invalid_quota');
+    entries.quotaPerDay = +body.quotaPerDay;
+  }
+  if (body.paymentNumber != null) {
+    const v = String(body.paymentNumber).trim();
+    if (!/^\+?[0-9 ]{5,20}$/.test(v))
+      return errRes(400, 'invalid_payment_number');
+    entries.paymentNumber = v;
+  }
+  if (body.minVersion != null) {
+    const v = String(body.minVersion).trim();
+    if (v.length > 32 || (v && !/^[0-9][0-9A-Za-z.\-]*$/.test(v)))
+      return errRes(400, 'invalid_min_version');
+    entries.minVersion = v;
+  }
+  if (body.updateUrl != null) {
+    const v = String(body.updateUrl).trim();
+    if (v.length > 500 || (v && !/^https?:\/\//.test(v)))
+      return errRes(400, 'invalid_update_url');
+    entries.updateUrl = v;
+  }
+  await setConfig(entries);
+  return okRes({ config: await publicConfig() });
+}
+async function adminBackup() {
+  const codes = await store.all(
+    `SELECT key_hash, key_prefix, type, status, max_devices,
+       expires_at, created_at FROM licenses ORDER BY id DESC LIMIT 1000`);
+  const devices = await store.all(
+    'SELECT * FROM devices ORDER BY last_seen DESC LIMIT 1000');
+  const subs = await store.all(
+    `SELECT id,device_hash,last6,amount,months,days,method,status,
+       created_at,decided_at FROM submissions
+     ORDER BY id DESC LIMIT 1000`);
+  const auditRows = await store.all(
+    'SELECT * FROM audit_logs ORDER BY id DESC LIMIT 1000');
+  // Hashes + prefixes only: raw keys are never stored, receipts excluded.
+  return okRes({ exportedAt: Date.now(), config: await publicConfig(),
+    codes: codes.map(r => ({ keyHash: r.key_hash, prefix: r.key_prefix,
+      type: r.type, status: r.status,
+      maxDevices: Number(r.max_devices), expiresAt: num(r.expires_at),
+      createdAt: Number(r.created_at) })),
+    devices: devices.map(r => ({ deviceHash: r.device_hash,
+      model: r.model || '', appVersion: r.app_version || '',
+      firstSeen: Number(r.first_seen), lastSeen: Number(r.last_seen),
+      banned: !!Number(r.banned), vipUntil: Number(r.vip_until || 0) })),
+    submissions: subs.map(r => ({ ...subRow(r), hasReceipt: undefined })),
+    audit: auditRows.map(auditRow) });
+}
+const auditRow = r => ({ id: Number(r.id), event: r.event_type,
+  prefix: r.license_prefix || null, detail: r.reason || null,
+  deviceHash: r.device_hash || null, success: !!Number(r.success),
+  createdAt: Number(r.created_at) });
+
+// Admin dispatch: every action (incl. unauthorized) is audited.
+async function adminRoute(method, path, body, ip) {
+  const seg = path.split('/').filter(Boolean); // api, admin, ...
+  const name = seg.slice(2)
+    .map(s => /^\d+$/.test(s) || s.length >= 16 ? 'id' : s)
+    .join('_') || 'admin';
+  const detail = seg.length > 3 ? seg[3] : null;
+  let r;
+  const m = (meth, re) => method === meth && re.test(path);
+  let mm;
+  if (m('GET', /^\/api\/admin\/overview$/)) r = await adminOverview();
+  else if (m('GET', /^\/api\/admin\/submissions$/)) {
+    const rows = await store.all(
+      `SELECT id,device_hash,last6,amount,months,days,method,status,
+         created_at,decided_at,
+         CASE WHEN receipt IS NULL THEN 0 ELSE 1 END has_receipt
+       FROM submissions ORDER BY created_at DESC, id DESC LIMIT 100`);
+    r = okRes({ submissions: rows.map(subRow) });
+  } else if ((mm = path.match(
+      /^\/api\/admin\/submissions\/(\d+)\/receipt$/)) && method === 'GET') {
+    const row = await store.get(
+      'SELECT receipt FROM submissions WHERE id=?', [+mm[1]]);
+    r = row && row.receipt && row.receipt.length
+      ? { status: 200, image: Buffer.from(row.receipt) }
+      : errRes(404, 'not_found');
+  } else if ((mm = path.match(
+      /^\/api\/admin\/submissions\/(\d+)\/(approve|reject)$/)) &&
+      method === 'POST') {
+    r = await decideSubmission(+mm[1], mm[2] === 'approve');
+  } else if (m('GET', /^\/api\/admin\/codes$/)) {
+    const rows = await store.all(
+      `SELECT l.key_prefix, l.type, l.status, l.max_devices,
+         l.expires_at, l.created_at,
+         (SELECT COUNT(*) FROM activations a
+          WHERE a.license_id=l.id) used
+       FROM licenses l ORDER BY l.created_at DESC, l.id DESC LIMIT 200`);
+    r = okRes({ codes: rows.map(x => ({ prefix: x.key_prefix,
+      type: x.type, status: x.status,
+      maxDevices: Number(x.max_devices), used: Number(x.used),
+      expiresAt: num(x.expires_at), createdAt: Number(x.created_at) })) });
+  } else if ((mm = path.match(
+      /^\/api\/admin\/codes\/([^/]+)\/revoke$/)) && method === 'POST') {
+    const prefix = decodeURIComponent(mm[1]).toUpperCase();
+    const changed = await store.run(
+      "UPDATE licenses SET status='revoked' WHERE key_prefix=?", [prefix]);
+    r = changed ? okRes({ prefix, revoked: changed })
+      : errRes(404, 'not_found');
+  } else if ((mm = path.match(
+      /^\/api\/admin\/codes\/([^/]+)\/devices$/)) && method === 'GET') {
+    const prefix = decodeURIComponent(mm[1]).toUpperCase();
+    const rows = await store.all(
+      `SELECT a.device_hash, a.app_version, a.activated_at,
+         a.last_verified_at, d.model, d.app_version dev_version
+       FROM activations a JOIN licenses l ON l.id=a.license_id
+       LEFT JOIN devices d ON d.device_hash=a.device_hash
+       WHERE l.key_prefix=? ORDER BY a.activated_at DESC LIMIT 200`,
+      [prefix]);
+    r = okRes({ devices: rows.map(x => ({ deviceHash: x.device_hash,
+      model: x.model || '',
+      appVersion: x.dev_version || x.app_version || '',
+      activatedAt: Number(x.activated_at),
+      lastVerifiedAt: num(x.last_verified_at) })) });
+  } else if (m('GET', /^\/api\/admin\/devices$/)) {
+    const rows = await store.all(
+      'SELECT * FROM devices ORDER BY last_seen DESC LIMIT 200');
+    r = okRes({ devices: rows.map(x => ({ deviceHash: x.device_hash,
+      model: x.model || '', appVersion: x.app_version || '',
+      firstSeen: Number(x.first_seen), lastSeen: Number(x.last_seen),
+      banned: !!Number(x.banned), vipUntil: Number(x.vip_until || 0) })) });
+  } else if ((mm = path.match(
+      /^\/api\/admin\/devices\/([^/]+)\/(ban|unban|reset-free|vip)$/)) &&
+      method === 'POST') {
+    const dev = decodeURIComponent(mm[1]), action = mm[2];
+    if (!validDevice(dev)) r = errRes(400, 'invalid_device');
+    else if (action === 'ban' || action === 'unban') {
+      await registerDevice(dev);
+      await store.run('UPDATE devices SET banned=? WHERE device_hash=?',
+        [action === 'ban' ? 1 : 0, dev]);
+      r = okRes({ deviceHash: dev, banned: action === 'ban' });
+    } else if (action === 'reset-free') {
+      const changed = await store.run(
+        'DELETE FROM free_redemptions WHERE device_hash=?', [dev]);
+      r = okRes({ deviceHash: dev, reset: changed > 0 });
+    } else { // vip {days: delta, may be negative}
+      const days = +body.days;
+      if (!isInt(days, -3650, 3650) || days === 0)
+        r = errRes(400, 'invalid_days');
+      else {
+        const vipUntil = await adjustVip(dev, days);
+        r = okRes({ deviceHash: dev, vipUntil,
+          vipDaysLeft: vipDaysLeft(vipUntil) });
+      }
+    }
+  } else if (m('POST', /^\/api\/admin\/gift$/)) {
+    const days = +body.days;
+    if (!isInt(days, -3650, 3650) || days === 0)
+      r = errRes(400, 'invalid_days');
+    else {
+      const now = Date.now();
+      const changed = days > 0
+        ? await store.run(
+          `UPDATE devices SET vip_until=
+             (CASE WHEN vip_until>? THEN vip_until ELSE ? END)+?`,
+          [now, now, days * DAY_MS])
+        : await store.run(
+          'UPDATE devices SET vip_until=vip_until+?', [days * DAY_MS]);
+      r = okRes({ count: changed, days });
+    }
+  } else if (m('POST', /^\/api\/admin\/config$/)) r = await adminConfig(body);
+  else if (m('POST', /^\/api\/admin\/broadcast$/)) {
+    const text = str(body.text, 500);
+    const cur = await publicConfig();
+    const broadcastId = cur.broadcastId + 1; // increments even on clear
+    await setConfig({ broadcastId, broadcastText: text });
+    r = okRes({ broadcastId, broadcastText: text });
+  } else if (m('POST', /^\/api\/admin\/announcement$/)) {
+    const title = str(body.title, 200), text = str(body.text, 2000);
+    let image; // undefined = keep, null = clear (imageBase64:"")
+    if (body.imageBase64 !== undefined) {
+      image = decodeImage(body.imageBase64, 800 * 1024);
+      if (image === 'too_large') r = errRes(413, 'image_too_large');
+      else if (image === 'invalid') r = errRes(400, 'invalid_image');
+    }
+    if (!r) {
+      const ann = await announcement();
+      const keep = ann && ann.image ? Buffer.from(ann.image) : null;
+      await store.run(
+        `INSERT INTO announcements(id,title,text,image,updated_at)
+         VALUES(1,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET title=excluded.title,
+           text=excluded.text, image=excluded.image,
+           updated_at=excluded.updated_at`,
+        [title, text, image === undefined ? keep : image, Date.now()]);
+      await setConfig({});
+      r = okRes({ config: await publicConfig() });
+    }
+  } else if (m('POST', /^\/api\/admin\/qr$/)) {
+    const image = decodeImage(body.imageBase64, 800 * 1024);
+    if (image === 'too_large') r = errRes(413, 'image_too_large');
+    else if (image === 'invalid') r = errRes(400, 'invalid_image');
+    else {
+      await setConfig({ qrImage: image ? image.toString('base64') : '' });
+      r = okRes({ config: await publicConfig() });
+    }
+  } else if (m('GET', /^\/api\/admin\/errors$/)) {
+    const rows = await store.all(
+      'SELECT * FROM errors ORDER BY created_at DESC, id DESC LIMIT 100');
+    r = okRes({ errors: rows.map(x => ({ id: Number(x.id),
+      deviceHash: x.device_hash || '', appVersion: x.app_version || '',
+      model: x.model || '', summary: x.summary || '',
+      createdAt: Number(x.created_at) })) });
+  } else if (m('GET', /^\/api\/admin\/audit$/)) {
+    const rows = await store.all(
+      'SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100');
+    r = okRes({ audit: rows.map(auditRow) });
+  } else if (m('GET', /^\/api\/admin\/backup$/)) r = await adminBackup();
+  else r = errRes(404, 'not_found');
+  await audit('admin_' + name,
+    detail && /^(FREE|MAXA)-/.test(detail) ? detail : null,
+    null, ip, r.status < 400,
+    r.status < 400 ? (detail || 'ok') : r.body.error);
+  return r;
+}
+
 function readBody(req) {
   return new Promise((res, rej) => {
-    let s = ''; req.on('data', c => { s += c; if (s.length > 65536) rej(new Error('big')); });
-    req.on('end', () => { try { res(JSON.parse(s || '{}')); } catch { rej(new Error('json')); } });
+    let s = '', big = false;
+    req.on('data', c => {
+      s += c;
+      // 800KB image as base64 is ~1.07MB; cap a little above that.
+      if (s.length > 1500000) { big = true; s = ''; }
+    });
+    req.on('end', () => {
+      if (big) return rej(Object.assign(new Error('big'), { status: 413 }));
+      try { res(JSON.parse(s || '{}')); }
+      catch { rej(Object.assign(new Error('json'), { status: 400 })); }
+    });
     req.on('error', rej);
   });
 }
 const server = http.createServer(async (req, res) => {
   const send = (status, body) => { res.writeHead(status,
     { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+  const sendImage = buf => { res.writeHead(200,
+    { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-cache' });
+    res.end(buf); };
   const ip = req.headers['x-forwarded-for']?.split(',')[0].trim()
     || req.socket.remoteAddress || '';
+  const path = (req.url || '').split('?')[0];
   try {
-    if (req.method === 'GET' && req.url === '/health') {
+    if (req.method === 'GET' && path === '/health') {
       // db field lets the admin confirm DATABASE_URL took effect.
       try {
         await ready(); await store.ping();
-        return send(200, { ok: true, db: DB_KIND });
+        return send(200, { ok: true, db: DB_KIND,
+          uptimeSec: uptimeSec(), version: VERSION });
       } catch (e) {
         console.error('health db check failed:', e.message);
-        return send(500, { ok: false, db: DB_KIND, error: 'db_unavailable' });
+        return send(500, { ok: false, db: DB_KIND, error: 'db_unavailable',
+          uptimeSec: uptimeSec(), version: VERSION });
       }
     }
-    if (req.method === 'POST' && req.url === '/api/license/activate') {
-      await ready();
-      const r = await activate(await readBody(req), ip);
-      return send(r.status, r.body);
+    await ready();
+    if (req.method === 'GET' && path === '/api/config')
+      return send(200, { ok: true, config: await publicConfig() });
+    if (req.method === 'GET' && path === '/api/config/qr') {
+      const m = await configMap();
+      return m.qrImage
+        ? sendImage(Buffer.from(m.qrImage, 'base64'))
+        : send(404, { ok: false, error: 'not_found' });
     }
-    if (req.method === 'POST' && req.url === '/api/admin/issue') {
-      await ready();
-      const r = await issue(await readBody(req), ip,
-        req.headers['x-admin-secret']);
-      return send(r.status, r.body);
+    if (req.method === 'GET' && path === '/api/announcement/image') {
+      const ann = await announcement();
+      return ann && ann.image && ann.image.length
+        ? sendImage(Buffer.from(ann.image))
+        : send(404, { ok: false, error: 'not_found' });
     }
-    if (req.method === 'POST' && req.url === '/api/license/verify') {
-      await ready();
-      const r = await verify(await readBody(req), ip);
-      return send(r.status, r.body);
+    if (req.method === 'POST' &&
+        (!path.startsWith('/api/admin/') || path === '/api/admin/issue')) {
+      const body = await readBody(req);
+      if (path === '/api/license/activate') {
+        const r = await activate(body, ip);
+        return send(r.status, r.body);
+      }
+      if (path === '/api/license/verify') {
+        const r = await verify(body, ip);
+        return send(r.status, r.body);
+      }
+      if (path === '/api/device/check') {
+        const r = await deviceCheck(body, ip);
+        return send(r.status, r.body);
+      }
+      if (path === '/api/submissions') {
+        const r = await submitPayment(body, ip);
+        return send(r.status, r.body);
+      }
+      if (path === '/api/errors') {
+        const r = await reportError(body, ip);
+        return send(r.status, r.body);
+      }
+      if (path === '/api/admin/issue') {
+        const r = await issue(body, ip, req.headers['x-admin-secret']);
+        return send(r.status, r.body);
+      }
+    }
+    if (path.startsWith('/api/admin/')) {
+      if (!adminOk(req.headers['x-admin-secret'])) {
+        await audit('admin_unauthorized', null, null, ip, false, path);
+        return send(401, { ok: false, error: 'unauthorized' });
+      }
+      const body = req.method === 'POST' ? await readBody(req) : {};
+      const r = await adminRoute(req.method, path, body, ip);
+      return r.image ? sendImage(r.image) : send(r.status, r.body);
     }
     send(404, { ok: false, error: 'not_found' });
   } catch (e) {
     console.error('request failed:', e.message);
-    send(500, { ok: false, error: 'server_error' });
+    send(e.status || 500,
+      { ok: false, error: e.status === 413 ? 'too_large'
+        : e.status === 400 ? 'invalid_json' : 'server_error' });
   }
 });
 if (require.main === module) {
@@ -484,4 +1009,5 @@ if (require.main === module) {
     .catch(e => console.error('db init failed, will retry:', e.message));
   server.listen(PORT, () => console.log('license server on :' + PORT));
 }
-module.exports = { server, store, ready, DB_KIND, hashKey, prefixOf, SECRET };
+module.exports = { server, store, ready, DB_KIND, hashKey, prefixOf, SECRET,
+  VERSION };
