@@ -7,6 +7,7 @@ const { DatabaseSync } = require('node:sqlite');
 const PORT = +(process.env.PORT || 8787);
 const DB_PATH = process.env.DB_PATH || __dirname + '/licenses.db';
 const SECRET = process.env.LICENSE_SECRET || 'dev-secret-change-me';
+const ADMIN_SECRET = process.env.ADMIN_SECRET || SECRET;
 const TOKEN_TTL_DAYS = +(process.env.TOKEN_TTL_DAYS || 30);
 const RATE_MAX = +(process.env.RATE_MAX || 20);       // per window
 const RATE_WINDOW_MS = +(process.env.RATE_WINDOW_MS || 60000);
@@ -162,6 +163,58 @@ function verify({ token, deviceHash }, ip) {
     expiresAt: lic.expires_at || null } };
 }
 
+
+// v12.4 admin issue: only admin-issued keys exist on the server.
+const KEY_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // unambiguous
+function adminOk(given) {
+  if (!given || typeof given !== 'string') return false;
+  const a = Buffer.from(given), b = Buffer.from(ADMIN_SECRET);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+function issue({ type, days, maxDevices }, ip, givenSecret) {
+  const fail = (code, status = 400) => {
+    audit('issue', null, null, ip, false, code);
+    return { status, body: { ok: false, error: code } };
+  };
+  if (rateLimited(ip, 'admin')) return fail('rate_limited', 429);
+  if (!adminOk(givenSecret)) return fail('unauthorized', 401);
+  if (type !== 'free' && type !== 'paid') return fail('invalid_type');
+  let md = maxDevices == null ? (type === 'free' ? 50 : 1) : +maxDevices;
+  if (!Number.isInteger(md) || md < 1 || md > 1000)
+    return fail('invalid_max_devices');
+  let exp = null;
+  if (type === 'paid') {
+    const d = days == null ? 30 : +days;
+    if (!Number.isInteger(d) || d < 1 || d > 36500)
+      return fail('invalid_days');
+    exp = Date.now() + d * 864e5;
+  } else if (days != null) {
+    const d = +days;
+    if (!Number.isInteger(d) || d < 1 || d > 36500)
+      return fail('invalid_days');
+    exp = Date.now() + d * 864e5;
+  }
+  const pre = type === 'free' ? 'FREE-' : 'MAXA-';
+  for (let tries = 0; tries < 20; tries++) {
+    let body = '';
+    const bytes = crypto.randomBytes(6);
+    for (let i = 0; i < 6; i++)
+      body += KEY_ALPHABET[bytes[i] % KEY_ALPHABET.length];
+    const key = pre + body;
+    try {
+      db.prepare(`INSERT INTO licenses(key_hash,key_prefix,type,max_devices,expires_at,created_at)
+        VALUES(?,?,?,?,?,?)`).run(hashKey(key), prefixOf(key), type,
+        md, exp, Date.now());
+      audit('issue', prefixOf(key), null, ip, true, type);
+      return { status: 200, body: { ok: true, key, type,
+        maxDevices: md, expiresAt: exp } };
+    } catch (e) {
+      if (!String(e.message).includes('UNIQUE')) throw e;
+    }
+  }
+  return fail('issue_failed', 500);
+}
+
 function readBody(req) {
   return new Promise((res, rej) => {
     let s = ''; req.on('data', c => { s += c; if (s.length > 65536) rej(new Error('big')); });
@@ -179,6 +232,11 @@ const server = http.createServer(async (req, res) => {
       return send(200, { ok: true });
     if (req.method === 'POST' && req.url === '/api/license/activate') {
       const r = activate(await readBody(req), ip);
+      return send(r.status, r.body);
+    }
+    if (req.method === 'POST' && req.url === '/api/admin/issue') {
+      const r = issue(await readBody(req), ip,
+        req.headers['x-admin-secret']);
       return send(r.status, r.body);
     }
     if (req.method === 'POST' && req.url === '/api/license/verify') {
