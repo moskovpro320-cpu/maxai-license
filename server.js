@@ -1,5 +1,5 @@
 'use strict';
-// Max Ai license + admin server (v2.1.0).
+// Max Ai license + admin server (v2.2.0).
 // Storage: Postgres (Neon) when DATABASE_URL is set — codes, activations,
 // FREE-once records, devices, submissions and config then survive Render
 // restarts/redeploys. Without DATABASE_URL it falls back to local SQLite
@@ -8,7 +8,7 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const STARTED_AT = Date.now();
 const PORT = +(process.env.PORT || 8787);
 const DB_PATH = process.env.DB_PATH || __dirname + '/licenses.db';
@@ -118,6 +118,10 @@ CREATE TABLE IF NOT EXISTS coupons(
 CREATE TABLE IF NOT EXISTS trial_claims(
   device_hash TEXT PRIMARY KEY, claimed_at ${big} NOT NULL,
   days INTEGER NOT NULL);
+-- v2.2.0: ads the admin deleted in-app; every phone hides these ids
+-- (Telegram post itself is untouched, it just stops showing in Max Ai).
+CREATE TABLE IF NOT EXISTS hidden_ads(
+  ad_id TEXT PRIMARY KEY, created_at ${big} NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_act_device ON activations(device_hash);
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_devices_last_seen ON devices(last_seen);
@@ -728,6 +732,31 @@ async function trialClaim(body, ip) {
   return okRes({ vipUntil, vipDaysLeft: vipDaysLeft(vipUntil), days });
 }
 
+// ---------- hidden ads (v2.2.0) ----------
+const AD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_:\-./]{0,199}$/;
+const validAdId = v => typeof v === 'string' && AD_ID_RE.test(v.trim());
+async function hiddenAdIds() {
+  const rows = await store.all(
+    'SELECT ad_id FROM hidden_ads ORDER BY created_at, ad_id LIMIT 1000');
+  return rows.map(r => r.ad_id);
+}
+async function hideAd(body) {
+  const adId = String(body.adId || '').trim();
+  if (!validAdId(adId)) return errRes(400, 'invalid_ad_id');
+  await store.run(
+    `INSERT INTO hidden_ads(ad_id,created_at) VALUES(?,?)
+     ON CONFLICT(ad_id) DO NOTHING`, [adId, Date.now()]);
+  return okRes({ adId, hidden: await hiddenAdIds() });
+}
+async function unhideAd(adId) {
+  adId = String(adId || '').trim();
+  if (!validAdId(adId)) return errRes(400, 'invalid_ad_id');
+  const changed = await store.run(
+    'DELETE FROM hidden_ads WHERE ad_id=?', [adId]);
+  return okRes({ adId, removed: changed > 0,
+    hidden: await hiddenAdIds() });
+}
+
 // ---------- admin ----------
 const KEY_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // unambiguous
 function adminOk(given) {
@@ -1230,6 +1259,13 @@ async function adminRoute(method, path, body, ip) {
   else if (m('GET', /^\/api\/admin\/stats\/daily$/))
     r = await adminDailyStats();
   else if (m('GET', /^\/api\/admin\/pending$/)) r = await adminPending();
+  else if (m('GET', /^\/api\/admin\/ads\/hidden$/))
+    r = okRes({ hidden: await hiddenAdIds() });
+  else if (m('POST', /^\/api\/admin\/ads\/hidden$/))
+    r = await hideAd(body);
+  else if ((mm = path.match(
+      /^\/api\/admin\/ads\/hidden\/(.+)$/)) && method === 'DELETE')
+    r = await unhideAd(decodeURIComponent(mm[1]));
   else r = errRes(404, 'not_found');
   await audit('admin_' + name,
     detail && /^(FREE|MAXA)-/.test(detail) ? detail : null,
@@ -1285,6 +1321,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && path === '/api/config')
       return send(200, { ok: true, config: await publicConfig() });
+    if (req.method === 'GET' && path === '/api/ads/hidden')
+      return send(200, { ok: true, hidden: await hiddenAdIds() });
     if (req.method === 'GET' && path === '/api/config/qr') {
       const m = await configMap();
       return m.qrImage
