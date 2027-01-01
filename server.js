@@ -1,5 +1,5 @@
 'use strict';
-// Max Ai license + admin server (v2.0.0).
+// Max Ai license + admin server (v2.1.0).
 // Storage: Postgres (Neon) when DATABASE_URL is set — codes, activations,
 // FREE-once records, devices, submissions and config then survive Render
 // restarts/redeploys. Without DATABASE_URL it falls back to local SQLite
@@ -8,7 +8,7 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const STARTED_AT = Date.now();
 const PORT = +(process.env.PORT || 8787);
 const DB_PATH = process.env.DB_PATH || __dirname + '/licenses.db';
@@ -95,19 +95,45 @@ CREATE TABLE IF NOT EXISTS submissions(
   receipt ${blob},
   status TEXT NOT NULL DEFAULT 'pending'
     CHECK(status IN('pending','approved','rejected')),
-  created_at ${big} NOT NULL, decided_at ${big});
+  created_at ${big} NOT NULL, decided_at ${big},
+  coupon_id ${big});
 CREATE TABLE IF NOT EXISTS announcements(
   id INTEGER PRIMARY KEY, title TEXT, text TEXT,
   image ${blob}, updated_at ${big});
 CREATE TABLE IF NOT EXISTS errors(
   id ${id}, device_hash TEXT, app_version TEXT, model TEXT,
   summary TEXT, created_at ${big} NOT NULL);
+CREATE TABLE IF NOT EXISTS support_messages(
+  id ${id}, device_hash TEXT NOT NULL,
+  sender TEXT NOT NULL CHECK(sender IN('user','admin')),
+  text TEXT NOT NULL, model TEXT, app_version TEXT,
+  read_by_user INTEGER NOT NULL DEFAULT 0,
+  read_by_admin INTEGER NOT NULL DEFAULT 0,
+  created_at ${big} NOT NULL);
+CREATE TABLE IF NOT EXISTS coupons(
+  id ${id}, code_hash TEXT NOT NULL UNIQUE, code_prefix TEXT NOT NULL,
+  discount_pct INTEGER NOT NULL, max_uses INTEGER NOT NULL,
+  used_count INTEGER NOT NULL DEFAULT 0, expires_at ${big},
+  active INTEGER NOT NULL DEFAULT 1, created_at ${big} NOT NULL);
+CREATE TABLE IF NOT EXISTS trial_claims(
+  device_hash TEXT PRIMARY KEY, claimed_at ${big} NOT NULL,
+  days INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_act_device ON activations(device_hash);
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_devices_last_seen ON devices(last_seen);
 CREATE INDEX IF NOT EXISTS idx_sub_device ON submissions(device_hash);
 CREATE INDEX IF NOT EXISTS idx_sub_status ON submissions(status);
-CREATE INDEX IF NOT EXISTS idx_errors_created ON errors(created_at);`;
+CREATE INDEX IF NOT EXISTS idx_errors_created ON errors(created_at);
+CREATE INDEX IF NOT EXISTS idx_support_device
+  ON support_messages(device_hash, id);
+CREATE INDEX IF NOT EXISTS idx_support_unread
+  ON support_messages(sender, read_by_admin);` +
+  // Migration for pre-v2.1 databases: CREATE TABLE IF NOT EXISTS above
+  // does not add coupon_id to an existing submissions table. Postgres
+  // supports ADD COLUMN IF NOT EXISTS; SQLite does not, so the SQLite
+  // store checks PRAGMA table_info instead (see sqliteStore).
+  (pg ? `
+ALTER TABLE submissions ADD COLUMN IF NOT EXISTS coupon_id BIGINT;` : '');
 }
 
 // ---------- SQLite store (local fallback) ----------
@@ -115,6 +141,11 @@ function sqliteStore() {
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(DB_PATH);
   db.exec(schemaSql(false));
+  // Migration for pre-v2.1 databases (SQLite has no ADD COLUMN
+  // IF NOT EXISTS): add submissions.coupon_id only when missing.
+  const subCols = db.prepare('PRAGMA table_info(submissions)').all();
+  if (!subCols.some(c => c.name === 'coupon_id'))
+    db.exec('ALTER TABLE submissions ADD COLUMN coupon_id INTEGER');
   const all = async (sql, p = []) => db.prepare(sql).all(...p);
   const get = async (sql, p = []) => db.prepare(sql).get(...p) || null;
   const run = async (sql, p = []) => db.prepare(sql).run(...p).changes;
@@ -430,6 +461,9 @@ async function publicConfig() {
     updateUrl: m.updateUrl || '',
     broadcastId: intOr(m.broadcastId, 0),
     broadcastText: m.broadcastText || '',
+    trialEnabled: m.trialEnabled == null ? true
+      : (m.trialEnabled === '1' || m.trialEnabled === 'true'),
+    trialDays: Math.min(30, Math.max(1, intOr(m.trialDays, 1))),
     annTitle: (ann && ann.title) || '',
     annText: (ann && ann.text) || '',
     hasQr: !!(m.qrImage),
@@ -454,6 +488,35 @@ const subRow = r => ({ id: Number(r.id), deviceHash: r.device_hash,
   createdAt: Number(r.created_at), decidedAt: num(r.decided_at),
   hasReceipt: !!(r.has_receipt != null ? Number(r.has_receipt)
     : (r.receipt && r.receipt.length)) });
+
+// ---------- coupons (shared) ----------
+// Codes are stored only as an HMAC hash (same scheme as license keys)
+// plus a display prefix; the raw code is shown once at creation.
+const COUPON_RE = /^[A-Z0-9-]{4,24}$/;
+const normCouponCode = c =>
+  typeof c === 'string' ? c.trim().toUpperCase() : '';
+const discountedAmount = (amount, pct) =>
+  Math.round(amount * (100 - pct) / 100);
+// Returns the coupon row only when usable right now. Every failure
+// (unknown / inactive / expired / exhausted) collapses to null so
+// callers answer one generic invalid_coupon (enumeration guard).
+async function findValidCoupon(rawCode) {
+  const code = normCouponCode(rawCode);
+  if (!COUPON_RE.test(code)) return null;
+  const r = await store.get(
+    'SELECT * FROM coupons WHERE code_hash=?', [hashKey(code)]);
+  if (!r || !Number(r.active)) return null;
+  if (r.expires_at != null && Number(r.expires_at) <= Date.now())
+    return null;
+  if (Number(r.used_count) >= Number(r.max_uses)) return null;
+  return { id: Number(r.id), discountPct: Number(r.discount_pct),
+    maxUses: Number(r.max_uses), usedCount: Number(r.used_count),
+    expiresAt: num(r.expires_at) };
+}
+const supportText = v => {
+  const t = typeof v === 'string' ? v.trim() : '';
+  return t.length >= 1 && t.length <= 1000 ? t : null;
+};
 
 // ---------- license activate / verify ----------
 async function activate({ licenseKey, deviceHash, appVersion, platform, model }, ip) {
@@ -542,16 +605,29 @@ async function submitPayment(body, ip) {
   if (receipt === 'invalid') return errRes(400, 'invalid_receipt');
   const d = await registerDevice(dev, body.model, body.appVersion);
   if (d.banned) return errRes(403, 'banned');
+  // Optional coupon: app sends the ORIGINAL amount + couponCode; the
+  // server validates and stores the discounted amount + coupon_id.
+  // An invalid coupon rejects the whole submission (nothing stored).
+  // used_count is only incremented on approve, not here.
+  let finalAmount = amount, couponId = null;
+  if (body.couponCode != null &&
+      !(typeof body.couponCode === 'string' &&
+        body.couponCode.trim() === '')) {
+    const coupon = await findValidCoupon(body.couponCode);
+    if (!coupon) return errRes(400, 'invalid_coupon');
+    finalAmount = discountedAmount(amount, coupon.discountPct);
+    couponId = coupon.id;
+  }
   const dup = await store.get(
     `SELECT id FROM submissions WHERE device_hash=? AND last6=?
      AND amount=? AND status IN('pending','approved') LIMIT 1`,
-    [dev, last6, amount]);
+    [dev, last6, finalAmount]);
   if (dup) return errRes(409, 'duplicate');
   const row = await store.get(
-    `INSERT INTO submissions(device_hash,last6,amount,months,days,method,receipt,status,created_at)
-     VALUES(?,?,?,?,?,?,?,'pending',?) RETURNING id`,
-    [dev, last6, amount, months, days, str(body.method, 32) || null,
-     receipt, Date.now()]);
+    `INSERT INTO submissions(device_hash,last6,amount,months,days,method,receipt,status,created_at,coupon_id)
+     VALUES(?,?,?,?,?,?,?,'pending',?,?) RETURNING id`,
+    [dev, last6, finalAmount, months, days, str(body.method, 32) || null,
+     receipt, Date.now(), couponId]);
   await audit('submission', null, dev, ip, true, 'id:' + row.id);
   return okRes({ id: Number(row.id), status: 'pending' });
 }
@@ -576,6 +652,80 @@ async function reportError(body, ip) {
     [dev ? dev.slice(0, 256) : null, str(body.appVersion, 64) || null,
      str(body.model, 128) || null, summary, Date.now()]);
   return okRes({});
+}
+
+// ---------- public: support / coupon / trial ----------
+async function supportMessage(body, ip) {
+  const dev = String(body.deviceHash || '');
+  if (!validDevice(dev)) return errRes(400, 'invalid_device');
+  if (rateLimited(ip, dev)) return errRes(429, 'rate_limited');
+  const text = supportText(body.text);
+  if (!text) return errRes(400, 'invalid_text');
+  const d = await registerDevice(dev, body.model, body.appVersion);
+  if (d.banned) return errRes(403, 'banned');
+  const row = await store.get(
+    `INSERT INTO support_messages(device_hash,sender,text,model,app_version,read_by_user,read_by_admin,created_at)
+     VALUES(?,'user',?,?,?,?,0,?) RETURNING id`,
+    [dev, text, str(body.model, 128) || null,
+     str(body.appVersion, 64) || null, 1, Date.now()]);
+  return okRes({ id: Number(row.id) });
+}
+async function supportMessages(deviceHash, ip) {
+  const dev = String(deviceHash || '');
+  if (!validDevice(dev)) return errRes(400, 'invalid_device');
+  if (rateLimited(ip, dev)) return errRes(429, 'rate_limited');
+  const rows = await store.all(
+    `SELECT id,sender,text,read_by_user,created_at
+     FROM support_messages WHERE device_hash=?
+     ORDER BY created_at ASC, id ASC LIMIT 200`, [dev]);
+  return okRes({ messages: rows.map(r => ({ id: Number(r.id),
+    sender: r.sender, text: r.text,
+    createdAt: Number(r.created_at),
+    readByUser: !!Number(r.read_by_user) })) });
+}
+async function supportRead(body, ip) {
+  const dev = String(body.deviceHash || '');
+  if (!validDevice(dev)) return errRes(400, 'invalid_device');
+  if (rateLimited(ip, dev)) return errRes(429, 'rate_limited');
+  await store.run(
+    `UPDATE support_messages SET read_by_user=1
+     WHERE device_hash=? AND sender='admin'`, [dev]);
+  return okRes({});
+}
+async function couponValidate(body, ip) {
+  const dev = String(body.deviceHash || '');
+  if (!validDevice(dev)) return errRes(400, 'invalid_device');
+  if (rateLimited(ip, dev)) return errRes(429, 'rate_limited');
+  const amount = Math.round(+body.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1e9)
+    return errRes(400, 'invalid_amount');
+  const coupon = await findValidCoupon(body.code);
+  if (!coupon) return errRes(400, 'invalid_coupon');
+  return okRes({ discountPct: coupon.discountPct,
+    amountAfter: discountedAmount(amount, coupon.discountPct) });
+}
+async function trialClaim(body, ip) {
+  const dev = String(body.deviceHash || '');
+  if (!validDevice(dev)) return errRes(400, 'invalid_device');
+  if (rateLimited(ip, dev)) return errRes(429, 'rate_limited');
+  const cfg = await publicConfig();
+  if (!cfg.trialEnabled) return errRes(400, 'trial_disabled');
+  const d = await registerDevice(dev, body.model, body.appVersion);
+  if (d.banned) return errRes(403, 'banned');
+  const days = cfg.trialDays;
+  // Insert the claim first: the PK makes a second claim (even a
+  // concurrent one) impossible, so VIP can never be granted twice.
+  try {
+    await store.run(
+      `INSERT INTO trial_claims(device_hash,claimed_at,days)
+       VALUES(?,?,?)`, [dev, Date.now(), days]);
+  } catch (e) {
+    if (isUniqueErr(e)) return errRes(409, 'trial_already_used');
+    throw e;
+  }
+  const vipUntil = await adjustVip(dev, days);
+  await audit('trial_claim', null, dev, ip, true, 'days:' + days);
+  return okRes({ vipUntil, vipDaysLeft: vipDaysLeft(vipUntil), days });
 }
 
 // ---------- admin ----------
@@ -669,9 +819,16 @@ async function decideSubmission(id, approve) {
     `UPDATE submissions SET status=?, decided_at=?
      WHERE id=? AND status='pending'`, [target, Date.now(), id]);
   let vipUntil = 0;
-  if (changed && approve)
+  if (changed && approve) {
     vipUntil = await adjustVip(sub.device_hash, Number(sub.days));
-  else {
+    // Coupon use counts on the pending->approved transition only
+    // (changed proves this call made it; re-approve returns above).
+    // No cap re-check here: exceeding max_uses still approves.
+    if (sub.coupon_id != null)
+      await store.run(
+        'UPDATE coupons SET used_count=used_count+1 WHERE id=?',
+        [Number(sub.coupon_id)]);
+  } else {
     const d = await getDevice(sub.device_hash);
     vipUntil = d ? d.vipUntil : 0;
   }
@@ -708,6 +865,20 @@ async function adminConfig(body) {
       return errRes(400, 'invalid_update_url');
     entries.updateUrl = v;
   }
+  if (body.trialEnabled != null) {
+    const v = body.trialEnabled;
+    if (typeof v !== 'boolean' && v !== 0 && v !== 1 &&
+        v !== 'true' && v !== 'false')
+      return errRes(400, 'invalid_trial_enabled');
+    entries.trialEnabled = (v === true || v === 1 || v === 'true')
+      ? '1' : '0';
+  }
+  if (body.trialDays != null) {
+    if (!Number.isFinite(+body.trialDays))
+      return errRes(400, 'invalid_trial_days');
+    entries.trialDays = Math.min(30,
+      Math.max(1, Math.round(+body.trialDays))); // clamp 1..30
+  }
   await setConfig(entries);
   return okRes({ config: await publicConfig() });
 }
@@ -740,6 +911,155 @@ const auditRow = r => ({ id: Number(r.id), event: r.event_type,
   prefix: r.license_prefix || null, detail: r.reason || null,
   deviceHash: r.device_hash || null, success: !!Number(r.success),
   createdAt: Number(r.created_at) });
+
+// ---------- admin: support / coupons / stats ----------
+async function adminSupportThreads() {
+  const threads = await store.all(
+    `SELECT s.device_hash, MAX(s.created_at) last_at, MAX(s.id) last_id,
+       SUM(CASE WHEN s.sender='user' AND s.read_by_admin=0
+           THEN 1 ELSE 0 END) unread,
+       d.model, d.app_version
+     FROM support_messages s
+     LEFT JOIN devices d ON d.device_hash=s.device_hash
+     GROUP BY s.device_hash, d.model, d.app_version
+     ORDER BY last_at DESC, last_id DESC LIMIT 100`);
+  const out = [];
+  for (const t of threads) {
+    // Last 100 messages of the thread, returned ascending.
+    const rows = await store.all(
+      `SELECT id,sender,text,model,app_version,created_at
+       FROM support_messages WHERE device_hash=?
+       ORDER BY created_at DESC, id DESC LIMIT 100`, [t.device_hash]);
+    rows.reverse();
+    let model = t.model || '', appVersion = t.app_version || '';
+    for (const r of rows) { // fall back to latest message metadata
+      if (r.model) model = model || r.model;
+      if (r.app_version) appVersion = appVersion || r.app_version;
+    }
+    out.push({ deviceHash: t.device_hash, model, appVersion,
+      unread: Number(t.unread || 0), lastAt: Number(t.last_at),
+      messages: rows.map(r => ({ id: Number(r.id), sender: r.sender,
+        text: r.text, createdAt: Number(r.created_at) })) });
+  }
+  return okRes({ threads: out });
+}
+async function adminSupportReply(body) {
+  const dev = String(body.deviceHash || '');
+  if (!validDevice(dev)) return errRes(400, 'invalid_device');
+  const text = supportText(body.text);
+  if (!text) return errRes(400, 'invalid_text');
+  const row = await store.get(
+    `INSERT INTO support_messages(device_hash,sender,text,model,app_version,read_by_user,read_by_admin,created_at)
+     VALUES(?,'admin',?,NULL,NULL,0,1,?) RETURNING id`,
+    [dev, text, Date.now()]);
+  await store.run(
+    `UPDATE support_messages SET read_by_admin=1
+     WHERE device_hash=? AND sender='user'`, [dev]);
+  return okRes({ id: Number(row.id) });
+}
+async function adminCreateCoupon(body) {
+  const discountPct = +body.discountPct;
+  if (!isInt(discountPct, 1, 90)) return errRes(400, 'invalid_discount');
+  const maxUses = +body.maxUses;
+  if (!isInt(maxUses, 1, 100000)) return errRes(400, 'invalid_max_uses');
+  const expiresDays = body.expiresDays == null ? 0 : +body.expiresDays;
+  if (!isInt(expiresDays, 0, 3650))
+    return errRes(400, 'invalid_expires_days');
+  const expiresAt = expiresDays ? Date.now() + expiresDays * DAY_MS : null;
+  const custom = body.code != null &&
+    !(typeof body.code === 'string' && body.code.trim() === '');
+  if (custom && !COUPON_RE.test(normCouponCode(body.code)))
+    return errRes(400, 'invalid_code');
+  const genCode = () => {
+    let s = 'SAVE-';
+    const bytes = crypto.randomBytes(6);
+    for (let i = 0; i < 6; i++)
+      s += KEY_ALPHABET[bytes[i] % KEY_ALPHABET.length];
+    return s;
+  };
+  for (let tries = 0; tries < 20; tries++) {
+    const code = custom ? normCouponCode(body.code) : genCode();
+    try {
+      const row = await store.get(
+        `INSERT INTO coupons(code_hash,code_prefix,discount_pct,max_uses,used_count,expires_at,active,created_at)
+         VALUES(?,?,?,?,0,?,1,?) RETURNING id`,
+        [hashKey(code), code.slice(0, 9), discountPct, maxUses,
+         expiresAt, Date.now()]);
+      return okRes({ id: Number(row.id), code, discountPct, maxUses,
+        expiresAt });
+    } catch (e) {
+      if (!isUniqueErr(e)) throw e;
+      if (custom) return errRes(409, 'coupon_exists');
+      // generated code collided: retry with a fresh one
+    }
+  }
+  return errRes(500, 'coupon_failed');
+}
+async function adminListCoupons() {
+  const rows = await store.all(
+    `SELECT id,code_prefix,discount_pct,max_uses,used_count,expires_at,
+       active,created_at FROM coupons
+     ORDER BY created_at DESC, id DESC LIMIT 200`);
+  return okRes({ coupons: rows.map(r => ({ id: Number(r.id),
+    prefix: r.code_prefix, discountPct: Number(r.discount_pct),
+    maxUses: Number(r.max_uses), usedCount: Number(r.used_count),
+    expiresAt: num(r.expires_at), active: !!Number(r.active),
+    createdAt: Number(r.created_at) })) });
+}
+async function adminDisableCoupon(body) {
+  const id = +body.id;
+  if (!isInt(id, 1, Number.MAX_SAFE_INTEGER))
+    return errRes(400, 'invalid_id');
+  const changed = await store.run(
+    'UPDATE coupons SET active=0 WHERE id=?', [id]);
+  return changed ? okRes({}) : errRes(404, 'not_found');
+}
+async function adminDailyStats() {
+  // Last 14 Asia/Yangon (+6:30) days incl. today, zero-filled,
+  // oldest first. Yangon has no DST, so a fixed offset is exact.
+  const OFFSET = (6 * 60 + 30) * 60000;
+  const shifted = new Date(Date.now() + OFFSET);
+  const todayStart = Date.UTC(shifted.getUTCFullYear(),
+    shifted.getUTCMonth(), shifted.getUTCDate()) - OFFSET;
+  const start0 = todayStart - 13 * DAY_MS, end = todayStart + DAY_MS;
+  const days = [];
+  for (let i = 0; i < 14; i++) {
+    const d = new Date(start0 + i * DAY_MS + OFFSET);
+    const pad = n => String(n).padStart(2, '0');
+    days.push({ date: d.getUTCFullYear() + '-' +
+      pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate()),
+      revenue: 0, newDevices: 0, submissions: 0 });
+  }
+  const bucket = t => Math.floor((Number(t) - start0) / DAY_MS);
+  const rev = await store.all(
+    `SELECT decided_at, amount FROM submissions
+     WHERE status='approved' AND decided_at>=? AND decided_at<?`,
+    [start0, end]);
+  for (const r of rev) days[bucket(r.decided_at)].revenue +=
+    Number(r.amount);
+  const devs = await store.all(
+    `SELECT first_seen FROM devices
+     WHERE first_seen>=? AND first_seen<?`, [start0, end]);
+  for (const r of devs) days[bucket(r.first_seen)].newDevices++;
+  const subs = await store.all(
+    `SELECT created_at FROM submissions
+     WHERE created_at>=? AND created_at<?`, [start0, end]);
+  for (const r of subs) days[bucket(r.created_at)].submissions++;
+  return okRes({ days });
+}
+async function adminPending() {
+  const latest = await store.get(
+    'SELECT MAX(id) c FROM submissions');
+  return okRes({
+    pendingSubmissions: await count(
+      "SELECT COUNT(*) c FROM submissions WHERE status='pending'"),
+    unreadSupport: await count(
+      `SELECT COUNT(*) c FROM support_messages
+       WHERE sender='user' AND read_by_admin=0`),
+    latestSubmissionId: latest && latest.c != null
+      ? Number(latest.c) : 0,
+  });
+}
 
 // Admin dispatch: every action (incl. unauthorized) is audited.
 async function adminRoute(method, path, body, ip) {
@@ -897,6 +1217,19 @@ async function adminRoute(method, path, body, ip) {
       'SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100');
     r = okRes({ audit: rows.map(auditRow) });
   } else if (m('GET', /^\/api\/admin\/backup$/)) r = await adminBackup();
+  else if (m('GET', /^\/api\/admin\/support$/))
+    r = await adminSupportThreads();
+  else if (m('POST', /^\/api\/admin\/support\/reply$/))
+    r = await adminSupportReply(body);
+  else if (m('POST', /^\/api\/admin\/coupons$/))
+    r = await adminCreateCoupon(body);
+  else if (m('GET', /^\/api\/admin\/coupons$/))
+    r = await adminListCoupons();
+  else if (m('POST', /^\/api\/admin\/coupons\/disable$/))
+    r = await adminDisableCoupon(body);
+  else if (m('GET', /^\/api\/admin\/stats\/daily$/))
+    r = await adminDailyStats();
+  else if (m('GET', /^\/api\/admin\/pending$/)) r = await adminPending();
   else r = errRes(404, 'not_found');
   await audit('admin_' + name,
     detail && /^(FREE|MAXA)-/.test(detail) ? detail : null,
@@ -929,7 +1262,8 @@ const server = http.createServer(async (req, res) => {
     res.end(buf); };
   const ip = req.headers['x-forwarded-for']?.split(',')[0].trim()
     || req.socket.remoteAddress || '';
-  const path = (req.url || '').split('?')[0];
+  const url = new URL(req.url || '/', 'http://localhost');
+  const path = url.pathname;
   try {
     if (req.method === 'GET' && path === '/health') {
       // db field lets the admin confirm DATABASE_URL took effect.
@@ -944,6 +1278,11 @@ const server = http.createServer(async (req, res) => {
       }
     }
     await ready();
+    if (req.method === 'GET' && path === '/api/support/messages') {
+      const r = await supportMessages(
+        url.searchParams.get('deviceHash'), ip);
+      return send(r.status, r.body);
+    }
     if (req.method === 'GET' && path === '/api/config')
       return send(200, { ok: true, config: await publicConfig() });
     if (req.method === 'GET' && path === '/api/config/qr') {
@@ -979,6 +1318,22 @@ const server = http.createServer(async (req, res) => {
       }
       if (path === '/api/errors') {
         const r = await reportError(body, ip);
+        return send(r.status, r.body);
+      }
+      if (path === '/api/support/message') {
+        const r = await supportMessage(body, ip);
+        return send(r.status, r.body);
+      }
+      if (path === '/api/support/read') {
+        const r = await supportRead(body, ip);
+        return send(r.status, r.body);
+      }
+      if (path === '/api/coupon/validate') {
+        const r = await couponValidate(body, ip);
+        return send(r.status, r.body);
+      }
+      if (path === '/api/trial/claim') {
+        const r = await trialClaim(body, ip);
         return send(r.status, r.body);
       }
       if (path === '/api/admin/issue') {
